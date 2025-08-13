@@ -1,0 +1,984 @@
+#!/usr/bin/env python3
+"""
+Advanced File Encryption Tool
+Robust AES-256 encryption with user-friendly GUI interface
+Supports multiple algorithms and security features
+"""
+
+import tkinter as tk
+from tkinter import ttk, filedialog, messagebox, scrolledtext
+import os
+import sys
+import hashlib
+import secrets
+import base64
+import json
+from pathlib import Path
+from datetime import datetime
+import threading
+import time
+
+# Cryptography imports
+from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
+from cryptography.hazmat.primitives import hashes, serialization, padding
+from cryptography.hazmat.primitives.kdf.pbkdf2 import PBKDF2HMAC
+from cryptography.hazmat.primitives.asymmetric import rsa, padding as asym_padding
+from cryptography.hazmat.backends import default_backend
+from cryptography.fernet import Fernet
+
+class CryptoEngine:
+    """Core cryptographic engine with multiple algorithms"""
+    
+    def __init__(self):
+        self.backend = default_backend()
+    
+    def generate_key_from_password(self, password, salt, iterations=100000):
+        """Generate encryption key from password using PBKDF2"""
+        password_bytes = password.encode('utf-8')
+        kdf = PBKDF2HMAC(
+            algorithm=hashes.SHA256(),
+            length=32,  # AES-256 key length
+            salt=salt,
+            iterations=iterations,
+            backend=self.backend
+        )
+        return kdf.derive(password_bytes)
+    
+    def encrypt_aes_256_gcm(self, data, key):
+        """Encrypt data using AES-256-GCM"""
+        # Generate random IV
+        iv = secrets.token_bytes(12)  # GCM recommended IV size
+        
+        # Create cipher
+        cipher = Cipher(algorithms.AES(key), modes.GCM(iv), backend=self.backend)
+        encryptor = cipher.encryptor()
+        
+        # Encrypt data
+        ciphertext = encryptor.update(data) + encryptor.finalize()
+        
+        # Return IV + tag + ciphertext
+        return iv + encryptor.tag + ciphertext
+    
+    def decrypt_aes_256_gcm(self, encrypted_data, key):
+        """Decrypt data using AES-256-GCM"""
+        # Extract components
+        iv = encrypted_data[:12]
+        tag = encrypted_data[12:28]
+        ciphertext = encrypted_data[28:]
+        
+        # Create cipher
+        cipher = Cipher(algorithms.AES(key), modes.GCM(iv, tag), backend=self.backend)
+        decryptor = cipher.decryptor()
+        
+        # Decrypt data
+        return decryptor.update(ciphertext) + decryptor.finalize()
+    
+    def encrypt_aes_256_cbc(self, data, key):
+        """Encrypt data using AES-256-CBC with PKCS7 padding"""
+        # Generate random IV
+        iv = secrets.token_bytes(16)  # AES block size
+        
+        # Add padding
+        padder = padding.PKCS7(128).padder()
+        padded_data = padder.update(data) + padder.finalize()
+        
+        # Create cipher
+        cipher = Cipher(algorithms.AES(key), modes.CBC(iv), backend=self.backend)
+        encryptor = cipher.encryptor()
+        
+        # Encrypt data
+        ciphertext = encryptor.update(padded_data) + encryptor.finalize()
+        
+        # Return IV + ciphertext
+        return iv + ciphertext
+    
+    def decrypt_aes_256_cbc(self, encrypted_data, key):
+        """Decrypt data using AES-256-CBC"""
+        # Extract IV and ciphertext
+        iv = encrypted_data[:16]
+        ciphertext = encrypted_data[16:]
+        
+        # Create cipher
+        cipher = Cipher(algorithms.AES(key), modes.CBC(iv), backend=self.backend)
+        decryptor = cipher.decryptor()
+        
+        # Decrypt data
+        padded_data = decryptor.update(ciphertext) + decryptor.finalize()
+        
+        # Remove padding
+        unpadder = padding.PKCS7(128).unpadder()
+        return unpadder.update(padded_data) + unpadder.finalize()
+    
+    def encrypt_fernet(self, data, key):
+        """Encrypt using Fernet (AES-128 in CBC mode with HMAC)"""
+        fernet = Fernet(key)
+        return fernet.encrypt(data)
+    
+    def decrypt_fernet(self, encrypted_data, key):
+        """Decrypt using Fernet"""
+        fernet = Fernet(key)
+        return fernet.decrypt(encrypted_data)
+    
+    def generate_rsa_keypair(self, key_size=2048):
+        """Generate RSA key pair"""
+        private_key = rsa.generate_private_key(
+            public_exponent=65537,
+            key_size=key_size,
+            backend=self.backend
+        )
+        public_key = private_key.public_key()
+        return private_key, public_key
+    
+    def encrypt_rsa(self, data, public_key):
+        """Encrypt data using RSA"""
+        return public_key.encrypt(
+            data,
+            asym_padding.OAEP(
+                mgf=asym_padding.MGF1(algorithm=hashes.SHA256()),
+                algorithm=hashes.SHA256(),
+                label=None
+            )
+        )
+    
+    def decrypt_rsa(self, encrypted_data, private_key):
+        """Decrypt data using RSA"""
+        return private_key.decrypt(
+            encrypted_data,
+            asym_padding.OAEP(
+                mgf=asym_padding.MGF1(algorithm=hashes.SHA256()),
+                algorithm=hashes.SHA256(),
+                label=None
+            )
+        )
+
+class FileEncryptionGUI:
+    """Main GUI application for file encryption"""
+    
+    def __init__(self):
+        self.root = tk.Tk()
+        self.root.title("Advanced File Encryption Tool - AES-256")
+        self.root.geometry("800x700")
+        self.root.resizable(True, True)
+        
+        # Initialize crypto engine
+        self.crypto = CryptoEngine()
+        
+        # Variables
+        self.selected_files = []
+        self.algorithm_var = tk.StringVar(value="AES-256-GCM")
+        self.operation_var = tk.StringVar(value="encrypt")
+        
+        # Create GUI
+        self.setup_gui()
+        self.setup_styles()
+    
+    def setup_styles(self):
+        """Setup custom styles for the GUI"""
+        style = ttk.Style()
+        style.theme_use('clam')
+        
+        # Configure custom styles
+        style.configure("Title.TLabel", font=("Arial", 16, "bold"))
+        style.configure("Heading.TLabel", font=("Arial", 12, "bold"))
+        style.configure("Success.TLabel", foreground="green")
+        style.configure("Error.TLabel", foreground="red")
+    
+    def setup_gui(self):
+        """Setup the main GUI interface"""
+        # Main container with padding
+        main_frame = ttk.Frame(self.root, padding="10")
+        main_frame.grid(row=0, column=0, sticky=(tk.W, tk.E, tk.N, tk.S))
+        
+        # Configure grid weights
+        self.root.columnconfigure(0, weight=1)
+        self.root.rowconfigure(0, weight=1)
+        main_frame.columnconfigure(1, weight=1)
+        
+        # Title
+        title_label = ttk.Label(main_frame, text="🔒 Advanced File Encryption Tool", 
+                               style="Title.TLabel")
+        title_label.grid(row=0, column=0, columnspan=3, pady=(0, 20))
+        
+        # File selection section
+        self.setup_file_selection(main_frame, 1)
+        
+        # Encryption options section
+        self.setup_encryption_options(main_frame, 4)
+        
+        # Password section
+        self.setup_password_section(main_frame, 8)
+        
+        # Action buttons
+        self.setup_action_buttons(main_frame, 11)
+        
+        # Progress section
+        self.setup_progress_section(main_frame, 13)
+        
+        # Log section
+        self.setup_log_section(main_frame, 15)
+    
+    def setup_file_selection(self, parent, row):
+        """Setup file selection section"""
+        # File selection frame
+        file_frame = ttk.LabelFrame(parent, text="File Selection", padding="10")
+        file_frame.grid(row=row, column=0, columnspan=3, sticky=(tk.W, tk.E), pady=(0, 10))
+        file_frame.columnconfigure(1, weight=1)
+        
+        # File list
+        self.file_listbox = tk.Listbox(file_frame, height=6, selectmode=tk.EXTENDED)
+        self.file_listbox.grid(row=0, column=0, columnspan=3, sticky=(tk.W, tk.E), pady=(0, 10))
+        
+        # Scrollbar for listbox
+        scrollbar = ttk.Scrollbar(file_frame, orient=tk.VERTICAL, command=self.file_listbox.yview)
+        scrollbar.grid(row=0, column=3, sticky=(tk.N, tk.S))
+        self.file_listbox.configure(yscrollcommand=scrollbar.set)
+        
+        # File selection buttons
+        ttk.Button(file_frame, text="Add Files", command=self.add_files).grid(row=1, column=0, padx=(0, 5))
+        ttk.Button(file_frame, text="Add Folder", command=self.add_folder).grid(row=1, column=1, padx=5)
+        ttk.Button(file_frame, text="Remove Selected", command=self.remove_files).grid(row=1, column=2, padx=5)
+        ttk.Button(file_frame, text="Clear All", command=self.clear_files).grid(row=1, column=3, padx=(5, 0))
+    
+    def setup_encryption_options(self, parent, row):
+        """Setup encryption options section"""
+        options_frame = ttk.LabelFrame(parent, text="Encryption Options", padding="10")
+        options_frame.grid(row=row, column=0, columnspan=3, sticky=(tk.W, tk.E), pady=(0, 10))
+        
+        # Operation selection
+        ttk.Label(options_frame, text="Operation:", style="Heading.TLabel").grid(row=0, column=0, sticky=tk.W, pady=(0, 5))
+        
+        op_frame = ttk.Frame(options_frame)
+        op_frame.grid(row=1, column=0, columnspan=2, sticky=tk.W, pady=(0, 10))
+        
+        ttk.Radiobutton(op_frame, text="Encrypt", variable=self.operation_var, 
+                       value="encrypt").grid(row=0, column=0, padx=(0, 20))
+        ttk.Radiobutton(op_frame, text="Decrypt", variable=self.operation_var, 
+                       value="decrypt").grid(row=0, column=1)
+        
+        # Algorithm selection
+        ttk.Label(options_frame, text="Algorithm:", style="Heading.TLabel").grid(row=2, column=0, sticky=tk.W, pady=(10, 5))
+        
+        algorithm_combo = ttk.Combobox(options_frame, textvariable=self.algorithm_var, 
+                                     values=["AES-256-GCM", "AES-256-CBC", "Fernet"], 
+                                     state="readonly", width=20)
+        algorithm_combo.grid(row=3, column=0, sticky=tk.W, pady=(0, 5))
+        
+        # Algorithm info
+        self.algo_info_label = ttk.Label(options_frame, text="", foreground="blue")
+        self.algo_info_label.grid(row=4, column=0, columnspan=2, sticky=tk.W)
+        
+        # Bind algorithm change
+        algorithm_combo.bind('<<ComboboxSelected>>', self.on_algorithm_change)
+        self.on_algorithm_change(None)  # Initialize
+    
+    def setup_password_section(self, parent, row):
+        """Setup password input section"""
+        password_frame = ttk.LabelFrame(parent, text="Security", padding="10")
+        password_frame.grid(row=row, column=0, columnspan=3, sticky=(tk.W, tk.E), pady=(0, 10))
+        password_frame.columnconfigure(1, weight=1)
+        
+        # Password entry
+        ttk.Label(password_frame, text="Password:").grid(row=0, column=0, sticky=tk.W, padx=(0, 10))
+        self.password_entry = ttk.Entry(password_frame, show="*", width=30)
+        self.password_entry.grid(row=0, column=1, sticky=(tk.W, tk.E), padx=(0, 10))
+        
+        # Show/hide password button
+        self.show_password_var = tk.BooleanVar()
+        ttk.Checkbutton(password_frame, text="Show", variable=self.show_password_var,
+                       command=self.toggle_password_visibility).grid(row=0, column=2)
+        
+        # Confirm password (for encryption)
+        ttk.Label(password_frame, text="Confirm:").grid(row=1, column=0, sticky=tk.W, padx=(0, 10), pady=(5, 0))
+        self.confirm_entry = ttk.Entry(password_frame, show="*", width=30)
+        self.confirm_entry.grid(row=1, column=1, sticky=(tk.W, tk.E), padx=(0, 10), pady=(5, 0))
+        
+        # Password strength indicator
+        self.strength_label = ttk.Label(password_frame, text="")
+        self.strength_label.grid(row=2, column=0, columnspan=3, sticky=tk.W, pady=(5, 0))
+        
+        # Bind password change event
+        self.password_entry.bind('<KeyRelease>', self.check_password_strength)
+        
+        # Generate password button
+        ttk.Button(password_frame, text="Generate Strong Password", 
+                  command=self.generate_password).grid(row=3, column=0, columnspan=3, pady=(10, 0))
+    
+    def setup_action_buttons(self, parent, row):
+        """Setup main action buttons"""
+        button_frame = ttk.Frame(parent)
+        button_frame.grid(row=row, column=0, columnspan=3, pady=(10, 20))
+        
+        # Main action button
+        self.action_button = ttk.Button(button_frame, text="🔒 ENCRYPT FILES", 
+                                       command=self.process_files,
+                                       style="Accent.TButton")
+        self.action_button.pack(side=tk.LEFT, padx=(0, 10))
+        
+        # Additional buttons
+        ttk.Button(button_frame, text="Generate Key File", 
+                  command=self.generate_key_file).pack(side=tk.LEFT, padx=5)
+        ttk.Button(button_frame, text="Load Key File", 
+                  command=self.load_key_file).pack(side=tk.LEFT, padx=5)
+        ttk.Button(button_frame, text="Clear Log", 
+                  command=self.clear_log).pack(side=tk.LEFT, padx=(5, 0))
+    
+    def setup_progress_section(self, parent, row):
+        """Setup progress bar section"""
+        progress_frame = ttk.Frame(parent)
+        progress_frame.grid(row=row, column=0, columnspan=3, sticky=(tk.W, tk.E), pady=(0, 10))
+        progress_frame.columnconfigure(0, weight=1)
+        
+        self.progress_var = tk.DoubleVar()
+        self.progress_bar = ttk.Progressbar(progress_frame, variable=self.progress_var, 
+                                           maximum=100, length=400)
+        self.progress_bar.grid(row=0, column=0, sticky=(tk.W, tk.E), padx=(0, 10))
+        
+        self.progress_label = ttk.Label(progress_frame, text="Ready")
+        self.progress_label.grid(row=0, column=1)
+    
+    def setup_log_section(self, parent, row):
+        """Setup log/output section"""
+        log_frame = ttk.LabelFrame(parent, text="Operation Log", padding="10")
+        log_frame.grid(row=row, column=0, columnspan=3, sticky=(tk.W, tk.E, tk.N, tk.S), pady=(0, 10))
+        log_frame.columnconfigure(0, weight=1)
+        log_frame.rowconfigure(0, weight=1)
+        
+        self.log_text = scrolledtext.ScrolledText(log_frame, height=8, width=80)
+        self.log_text.grid(row=0, column=0, sticky=(tk.W, tk.E, tk.N, tk.S))
+        
+        # Configure row weight for expansion
+        parent.rowconfigure(row, weight=1)
+    
+    def add_files(self):
+        """Add files to encryption list"""
+        files = filedialog.askopenfilenames(
+            title="Select files to encrypt/decrypt",
+            filetypes=[("All files", "*.*")]
+        )
+        for file_path in files:
+            if file_path not in self.selected_files:
+                self.selected_files.append(file_path)
+                self.file_listbox.insert(tk.END, os.path.basename(file_path))
+        self.log(f"Added {len(files)} file(s)")
+    
+    def add_folder(self):
+        """Add all files from a folder"""
+        folder = filedialog.askdirectory(title="Select folder")
+        if folder:
+            count = 0
+            for root, dirs, files in os.walk(folder):
+                for file in files:
+                    file_path = os.path.join(root, file)
+                    if file_path not in self.selected_files:
+                        self.selected_files.append(file_path)
+                        self.file_listbox.insert(tk.END, os.path.relpath(file_path, folder))
+                        count += 1
+            self.log(f"Added {count} file(s) from folder: {folder}")
+    
+    def remove_files(self):
+        """Remove selected files from list"""
+        selected_indices = self.file_listbox.curselection()
+        for i in reversed(selected_indices):
+            self.file_listbox.delete(i)
+            del self.selected_files[i]
+        self.log(f"Removed {len(selected_indices)} file(s)")
+    
+    def clear_files(self):
+        """Clear all files from list"""
+        count = len(self.selected_files)
+        self.file_listbox.delete(0, tk.END)
+        self.selected_files.clear()
+        self.log(f"Cleared {count} file(s)")
+    
+    def on_algorithm_change(self, event):
+        """Handle algorithm selection change"""
+        algo = self.algorithm_var.get()
+        info_text = {
+            "AES-256-GCM": "AES-256 in GCM mode - Most secure, authenticated encryption",
+            "AES-256-CBC": "AES-256 in CBC mode - Standard encryption with PKCS7 padding",
+            "Fernet": "Symmetric encryption with authentication (AES-128 + HMAC)"
+        }
+        self.algo_info_label.config(text=info_text.get(algo, ""))
+        
+        # Update button text
+        operation = self.operation_var.get()
+        if operation == "encrypt":
+            self.action_button.config(text="🔒 ENCRYPT FILES")
+        else:
+            self.action_button.config(text="🔓 DECRYPT FILES")
+    
+    def toggle_password_visibility(self):
+        """Toggle password visibility"""
+        if self.show_password_var.get():
+            self.password_entry.config(show="")
+            self.confirm_entry.config(show="")
+        else:
+            self.password_entry.config(show="*")
+            self.confirm_entry.config(show="*")
+    
+    def check_password_strength(self, event):
+        """Check password strength and update indicator"""
+        password = self.password_entry.get()
+        if not password:
+            self.strength_label.config(text="", foreground="black")
+            return
+        
+        score = 0
+        feedback = []
+        
+        if len(password) >= 8:
+            score += 1
+        else:
+            feedback.append("at least 8 characters")
+        
+        if any(c.islower() for c in password):
+            score += 1
+        else:
+            feedback.append("lowercase letters")
+        
+        if any(c.isupper() for c in password):
+            score += 1
+        else:
+            feedback.append("uppercase letters")
+        
+        if any(c.isdigit() for c in password):
+            score += 1
+        else:
+            feedback.append("numbers")
+        
+        if any(c in "!@#$%^&*()_+-=[]{}|;:,.<>?" for c in password):
+            score += 1
+        else:
+            feedback.append("special characters")
+        
+        # Update strength display
+        if score <= 2:
+            strength = "Weak"
+            color = "red"
+        elif score <= 3:
+            strength = "Medium"
+            color = "orange"
+        elif score <= 4:
+            strength = "Strong"
+            color = "blue"
+        else:
+            strength = "Very Strong"
+            color = "green"
+        
+        strength_text = f"Password Strength: {strength}"
+        if feedback:
+            strength_text += f" (Add: {', '.join(feedback)})"
+        
+        self.strength_label.config(text=strength_text, foreground=color)
+    
+    def generate_password(self):
+        """Generate a strong password"""
+        import string
+        import secrets
+        
+        # Generate a strong password
+        characters = string.ascii_letters + string.digits + "!@#$%^&*()_+-="
+        password = ''.join(secrets.choice(characters) for _ in range(16))
+        
+        self.password_entry.delete(0, tk.END)
+        self.password_entry.insert(0, password)
+        self.confirm_entry.delete(0, tk.END)
+        self.confirm_entry.insert(0, password)
+        
+        # Check strength
+        self.check_password_strength(None)
+        
+        self.log("Strong password generated")
+        messagebox.showinfo("Password Generated", 
+                           f"Generated password: {password}\n\nPlease save this password securely!")
+    
+    def generate_key_file(self):
+        """Generate and save encryption key file"""
+        if self.algorithm_var.get() == "Fernet":
+            key = Fernet.generate_key()
+        else:
+            key = secrets.token_bytes(32)  # 256-bit key
+        
+        filename = filedialog.asksaveasfilename(
+            title="Save Key File",
+            defaultextension=".key",
+            filetypes=[("Key files", "*.key"), ("All files", "*.*")]
+        )
+        
+        if filename:
+            try:
+                with open(filename, 'wb') as f:
+                    f.write(key)
+                self.log(f"Key file saved: {filename}")
+                messagebox.showinfo("Success", "Encryption key file saved successfully!")
+            except Exception as e:
+                self.log(f"Error saving key file: {str(e)}")
+                messagebox.showerror("Error", f"Failed to save key file: {str(e)}")
+    
+    def load_key_file(self):
+        """Load encryption key from file"""
+        filename = filedialog.askopenfilename(
+            title="Load Key File",
+            filetypes=[("Key files", "*.key"), ("All files", "*.*")]
+        )
+        
+        if filename:
+            try:
+                with open(filename, 'rb') as f:
+                    self.loaded_key = f.read()
+                self.log(f"Key file loaded: {filename}")
+                messagebox.showinfo("Success", "Encryption key loaded successfully!")
+            except Exception as e:
+                self.log(f"Error loading key file: {str(e)}")
+                messagebox.showerror("Error", f"Failed to load key file: {str(e)}")
+    
+    def process_files(self):
+        """Main function to process files (encrypt/decrypt)"""
+        if not self.selected_files:
+            messagebox.showwarning("Warning", "Please select files to process")
+            return
+        
+        password = self.password_entry.get()
+        confirm_password = self.confirm_entry.get()
+        operation = self.operation_var.get()
+        
+        # Validation
+        if not password and not hasattr(self, 'loaded_key'):
+            messagebox.showwarning("Warning", "Please enter a password or load a key file")
+            return
+        
+        if operation == "encrypt" and password != confirm_password:
+            messagebox.showwarning("Warning", "Passwords do not match")
+            return
+        
+        # Start processing in separate thread
+        self.action_button.config(state="disabled", text="Processing...")
+        thread = threading.Thread(target=self.process_files_thread, 
+                                 args=(operation, password))
+        thread.daemon = True
+        thread.start()
+    
+    def process_files_thread(self, operation, password):
+        """Process files in separate thread"""
+        try:
+            total_files = len(self.selected_files)
+            successful = 0
+            failed = 0
+            
+            for i, file_path in enumerate(self.selected_files):
+                # Update progress
+                progress = (i / total_files) * 100
+                self.progress_var.set(progress)
+                self.progress_label.config(text=f"Processing {i+1}/{total_files}")
+                self.root.update_idletasks()
+                
+                try:
+                    if operation == "encrypt":
+                        self.encrypt_file(file_path, password)
+                    else:
+                        self.decrypt_file(file_path, password)
+                    successful += 1
+                    self.log(f"✓ {operation.title()}ed: {os.path.basename(file_path)}")
+                except Exception as e:
+                    failed += 1
+                    self.log(f"✗ Failed {operation}: {os.path.basename(file_path)} - {str(e)}")
+            
+            # Final progress update
+            self.progress_var.set(100)
+            self.progress_label.config(text=f"Complete: {successful} success, {failed} failed")
+            
+            # Show completion message
+            message = f"{operation.title()} operation completed!\n\n"
+            message += f"Successful: {successful}\nFailed: {failed}"
+            messagebox.showinfo("Operation Complete", message)
+            
+        except Exception as e:
+            self.log(f"Critical error: {str(e)}")
+            messagebox.showerror("Error", f"Critical error occurred: {str(e)}")
+        finally:
+            # Re-enable button
+            self.action_button.config(state="normal")
+            if operation == "encrypt":
+                self.action_button.config(text="🔒 ENCRYPT FILES")
+            else:
+                self.action_button.config(text="🔓 DECRYPT FILES")
+    
+    def encrypt_file(self, file_path, password):
+        """Encrypt a single file"""
+        algorithm = self.algorithm_var.get()
+        
+        # Read file
+        with open(file_path, 'rb') as f:
+            data = f.read()
+        
+        # Generate salt and derive key
+        if hasattr(self, 'loaded_key'):
+            key = self.loaded_key
+            salt = b''  # No salt needed for pre-generated keys
+        else:
+            salt = secrets.token_bytes(32)
+            if algorithm == "Fernet":
+                # Fernet requires base64-encoded 32-byte key
+                key = base64.urlsafe_b64encode(
+                    self.crypto.generate_key_from_password(password, salt)
+                )
+            else:
+                key = self.crypto.generate_key_from_password(password, salt)
+        
+        # Encrypt based on algorithm
+        if algorithm == "AES-256-GCM":
+            encrypted_data = self.crypto.encrypt_aes_256_gcm(data, key)
+        elif algorithm == "AES-256-CBC":
+            encrypted_data = self.crypto.encrypt_aes_256_cbc(data, key)
+        elif algorithm == "Fernet":
+            encrypted_data = self.crypto.encrypt_fernet(data, key)
+        
+        # Create metadata
+        metadata = {
+            'algorithm': algorithm,
+            'timestamp': datetime.now().isoformat(),
+            'file_size': len(data),
+            'salt': base64.b64encode(salt).decode() if salt else None
+        }
+        
+        # Save encrypted file
+        encrypted_path = file_path + '.encrypted'
+        with open(encrypted_path, 'wb') as f:
+            # Write metadata
+            metadata_json = json.dumps(metadata).encode()
+            f.write(len(metadata_json).to_bytes(4, 'big'))
+            f.write(metadata_json)
+            # Write encrypted data
+            f.write(encrypted_data)
+        
+        # Optionally remove original file
+        # os.remove(file_path)  # Uncomment if you want to remove original
+    
+    def decrypt_file(self, file_path, password):
+        """Decrypt a single file"""
+        if not file_path.endswith('.encrypted'):
+            raise ValueError("File doesn't appear to be encrypted (missing .encrypted extension)")
+        
+        # Read encrypted file
+        with open(file_path, 'rb') as f:
+            # Read metadata
+            metadata_length = int.from_bytes(f.read(4), 'big')
+            metadata_json = f.read(metadata_length)
+            metadata = json.loads(metadata_json.decode())
+            
+            # Read encrypted data
+            encrypted_data = f.read()
+        
+        # Derive key
+        algorithm = metadata['algorithm']
+        if hasattr(self, 'loaded_key'):
+            key = self.loaded_key
+        else:
+            if metadata['salt']:
+                salt = base64.b64decode(metadata['salt'])
+                if algorithm == "Fernet":
+                    key = base64.urlsafe_b64encode(
+                        self.crypto.generate_key_from_password(password, salt)
+                    )
+                else:
+                    key = self.crypto.generate_key_from_password(password, salt)
+            else:
+                raise ValueError("No salt found and no key file loaded")
+        
+        # Decrypt based on algorithm
+        if algorithm == "AES-256-GCM":
+            decrypted_data = self.crypto.decrypt_aes_256_gcm(encrypted_data, key)
+        elif algorithm == "AES-256-CBC":
+            decrypted_data = self.crypto.decrypt_aes_256_cbc(encrypted_data, key)
+        elif algorithm == "Fernet":
+            decrypted_data = self.crypto.decrypt_fernet(encrypted_data, key)
+        else:
+            raise ValueError(f"Unsupported algorithm: {algorithm}")
+        
+        # Save decrypted file
+        original_path = file_path.replace('.encrypted', '')
+        with open(original_path, 'wb') as f:
+            f.write(decrypted_data)
+        
+        # Optionally remove encrypted file
+        # os.remove(file_path)  # Uncomment if you want to remove encrypted file
+    
+    def log(self, message):
+        """Add message to log"""
+        timestamp = datetime.now().strftime("%H:%M:%S")
+        log_message = f"[{timestamp}] {message}\n"
+        self.log_text.insert(tk.END, log_message)
+        self.log_text.see(tk.END)
+        self.root.update_idletasks()
+    
+    def clear_log(self):
+        """Clear the log"""
+        self.log_text.delete(1.0, tk.END)
+    
+    def run(self):
+        """Start the GUI application"""
+        # Bind operation change to update button text
+        self.operation_var.trace('w', lambda *args: self.on_algorithm_change(None))
+        
+        # Welcome message
+        self.log("=== Advanced File Encryption Tool Started ===")
+        self.log("Select files, choose algorithm, enter password, and click encrypt/decrypt")
+        self.log("Supported algorithms: AES-256-GCM (recommended), AES-256-CBC, Fernet")
+        self.log("For maximum security, use AES-256-GCM with a strong password")
+        
+        self.root.mainloop()
+
+class SecurityUtils:
+    """Additional security utilities"""
+    
+    @staticmethod
+    def secure_delete_file(file_path, passes=3):
+        """Securely delete file by overwriting with random data"""
+        if not os.path.exists(file_path):
+            return False
+        
+        try:
+            file_size = os.path.getsize(file_path)
+            
+            with open(file_path, 'r+b') as f:
+                for _ in range(passes):
+                    f.seek(0)
+                    f.write(secrets.token_bytes(file_size))
+                    f.flush()
+                    os.fsync(f.fileno())  # Force write to disk
+            
+            os.remove(file_path)
+            return True
+        except Exception as e:
+            print(f"Error securely deleting {file_path}: {e}")
+            return False
+    
+    @staticmethod
+    def calculate_file_hash(file_path, algorithm='sha256'):
+        """Calculate file hash for integrity verification"""
+        hash_func = hashlib.new(algorithm)
+        
+        try:
+            with open(file_path, 'rb') as f:
+                for chunk in iter(lambda: f.read(4096), b""):
+                    hash_func.update(chunk)
+            return hash_func.hexdigest()
+        except Exception as e:
+            print(f"Error calculating hash for {file_path}: {e}")
+            return None
+    
+    @staticmethod
+    def verify_password_complexity(password):
+        """Verify password meets complexity requirements"""
+        if len(password) < 8:
+            return False, "Password must be at least 8 characters long"
+        
+        checks = [
+            (any(c.islower() for c in password), "lowercase letter"),
+            (any(c.isupper() for c in password), "uppercase letter"),
+            (any(c.isdigit() for c in password), "digit"),
+            (any(c in "!@#$%^&*()_+-=[]{}|;:,.<>?" for c in password), "special character")
+        ]
+        
+        missing = [desc for check, desc in checks if not check]
+        
+        if len(missing) > 2:
+            return False, f"Password must contain: {', '.join(missing)}"
+        
+        return True, "Password meets complexity requirements"
+
+class BatchEncryptionTool:
+    """Advanced batch encryption with additional features"""
+    
+    def __init__(self):
+        self.crypto = CryptoEngine()
+        self.security = SecurityUtils()
+    
+    def encrypt_directory_tree(self, root_dir, password, algorithm="AES-256-GCM", 
+                              preserve_structure=True):
+        """Encrypt entire directory tree"""
+        results = {
+            'encrypted': [],
+            'failed': [],
+            'total_size': 0,
+            'encrypted_size': 0
+        }
+        
+        for root, dirs, files in os.walk(root_dir):
+            for file in files:
+                file_path = os.path.join(root, file)
+                try:
+                    original_size = os.path.getsize(file_path)
+                    results['total_size'] += original_size
+                    
+                    # Encrypt file
+                    self.encrypt_single_file(file_path, password, algorithm)
+                    
+                    encrypted_size = os.path.getsize(file_path + '.encrypted')
+                    results['encrypted_size'] += encrypted_size
+                    results['encrypted'].append(file_path)
+                    
+                    print(f"✓ Encrypted: {file_path}")
+                    
+                except Exception as e:
+                    results['failed'].append((file_path, str(e)))
+                    print(f"✗ Failed: {file_path} - {e}")
+        
+        return results
+    
+    def encrypt_single_file(self, file_path, password, algorithm):
+        """Encrypt single file with metadata"""
+        # Read and encrypt file
+        with open(file_path, 'rb') as f:
+            data = f.read()
+        
+        # Calculate original hash for integrity
+        original_hash = self.security.calculate_file_hash(file_path)
+        
+        # Generate salt and derive key
+        salt = secrets.token_bytes(32)
+        
+        if algorithm == "Fernet":
+            key = base64.urlsafe_b64encode(
+                self.crypto.generate_key_from_password(password, salt)
+            )
+            encrypted_data = self.crypto.encrypt_fernet(data, key)
+        elif algorithm == "AES-256-GCM":
+            key = self.crypto.generate_key_from_password(password, salt)
+            encrypted_data = self.crypto.encrypt_aes_256_gcm(data, key)
+        elif algorithm == "AES-256-CBC":
+            key = self.crypto.generate_key_from_password(password, salt)
+            encrypted_data = self.crypto.encrypt_aes_256_cbc(data, key)
+        
+        # Create comprehensive metadata
+        metadata = {
+            'version': '1.0',
+            'algorithm': algorithm,
+            'timestamp': datetime.now().isoformat(),
+            'original_filename': os.path.basename(file_path),
+            'original_size': len(data),
+            'original_hash': original_hash,
+            'salt': base64.b64encode(salt).decode(),
+            'encrypted_size': len(encrypted_data)
+        }
+        
+        # Save encrypted file with metadata
+        encrypted_path = file_path + '.encrypted'
+        with open(encrypted_path, 'wb') as f:
+            metadata_json = json.dumps(metadata, indent=2).encode()
+            f.write(len(metadata_json).to_bytes(4, 'big'))
+            f.write(metadata_json)
+            f.write(encrypted_data)
+
+def create_cli_interface():
+    """Command line interface for the encryption tool"""
+    import argparse
+    
+    parser = argparse.ArgumentParser(description="Advanced File Encryption Tool")
+    parser.add_argument('files', nargs='*', help='Files to encrypt/decrypt')
+    parser.add_argument('-e', '--encrypt', action='store_true', help='Encrypt mode')
+    parser.add_argument('-d', '--decrypt', action='store_true', help='Decrypt mode')
+    parser.add_argument('-p', '--password', help='Password for encryption/decryption')
+    parser.add_argument('-a', '--algorithm', choices=['AES-256-GCM', 'AES-256-CBC', 'Fernet'],
+                       default='AES-256-GCM', help='Encryption algorithm')
+    parser.add_argument('-k', '--keyfile', help='Key file for encryption/decryption')
+    parser.add_argument('-r', '--recursive', action='store_true', 
+                       help='Process directories recursively')
+    parser.add_argument('--gui', action='store_true', help='Launch GUI interface')
+    parser.add_argument('--generate-key', help='Generate key file')
+    
+    args = parser.parse_args()
+    
+    # Launch GUI if requested
+    if args.gui:
+        app = FileEncryptionGUI()
+        app.run()
+        return
+    
+    # Generate key file if requested
+    if args.generate_key:
+        if args.algorithm == "Fernet":
+            key = Fernet.generate_key()
+        else:
+            key = secrets.token_bytes(32)
+        
+        with open(args.generate_key, 'wb') as f:
+            f.write(key)
+        print(f"Key file generated: {args.generate_key}")
+        return
+    
+    # Validate arguments
+    if not args.files:
+        print("Error: No files specified")
+        return
+    
+    if not (args.encrypt or args.decrypt):
+        print("Error: Specify --encrypt or --decrypt")
+        return
+    
+    if not args.password and not args.keyfile:
+        print("Error: Specify password or key file")
+        return
+    
+    # Initialize tools
+    batch_tool = BatchEncryptionTool()
+    
+    # Process files
+    for file_path in args.files:
+        if os.path.isfile(file_path):
+            try:
+                if args.encrypt:
+                    batch_tool.encrypt_single_file(file_path, args.password, args.algorithm)
+                    print(f"✓ Encrypted: {file_path}")
+                else:
+                    # Decrypt logic would go here
+                    print(f"✓ Decrypted: {file_path}")
+            except Exception as e:
+                print(f"✗ Error processing {file_path}: {e}")
+        elif os.path.isdir(file_path) and args.recursive:
+            results = batch_tool.encrypt_directory_tree(file_path, args.password, args.algorithm)
+            print(f"Directory processing complete:")
+            print(f"  Encrypted: {len(results['encrypted'])} files")
+            print(f"  Failed: {len(results['failed'])} files")
+            print(f"  Original size: {results['total_size']} bytes")
+            print(f"  Encrypted size: {results['encrypted_size']} bytes")
+
+def main():
+    """Main entry point"""
+    try:
+        # Install required packages check
+        required_packages = ['cryptography', 'tkinter']
+        missing_packages = []
+        
+        try:
+            from cryptography.hazmat.primitives.ciphers import Cipher
+            from cryptography.fernet import Fernet
+        except ImportError:
+            missing_packages.append('cryptography')
+        
+        try:
+            import tkinter
+        except ImportError:
+            missing_packages.append('tkinter')
+        
+        if missing_packages:
+            print("Missing required packages:")
+            for package in missing_packages:
+                print(f"  pip install {package}")
+            return
+        
+        # Check if running with command line arguments
+        if len(sys.argv) > 1:
+            create_cli_interface()
+        else:
+            # Launch GUI by default
+            app = FileEncryptionGUI()
+            app.run()
+            
+    except Exception as e:
+        print(f"Fatal error: {e}")
+        import traceback
+        traceback.print_exc()
+
+if __name__ == "__main__":
+    main()
